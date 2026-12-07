@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>照片管家 1.0 · 本地摄影工作台</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 顶部主导航（进入选片室时自动隐藏） -->
+    <header id="main-header" class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-name">照片管家</span>
+          <span class="brand-ver">1.0</span>
+        </div>
+        <nav class="nav-tabs" id="nav-tabs">
+          <button class="nav-tab active" data-view="dashboard">工作台</button>
+          <button class="nav-tab" data-view="gallery">相册与成片</button>
+          <button class="nav-tab" data-view="import">导入照片</button>
+          <button class="nav-tab" data-view="stats">拍照统计</button>
+          <button class="nav-tab" data-view="health">空间体检</button>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="menu-wrap">
+          <button id="btn-quick-folders" class="btn btn-secondary btn-sm">打开文件夹 ▾</button>
+          <div id="quick-folders-menu" class="dropdown-menu top-drop hidden">
+            <button class="dropdown-item" data-action="open-lib-dir" data-key="picked">打开「精选」（导 LR 用）</button>
+            <button class="dropdown-item" data-action="open-lib-dir" data-key="originals">打开「原片」目录</button>
+            <button class="dropdown-item" data-action="open-lib-dir" data-key="exports">打开「成片」目录</button>
+            <button class="dropdown-item" data-action="open-lib-dir" data-key="memories">打开「回忆」目录</button>
+            <button class="dropdown-item" data-action="open-lib-dir" data-key="root">打开图库根目录</button>
+            <button class="dropdown-item" data-action="copy-lib-dir" data-key="picked">复制「精选」路径</button>
+          </div>
+        </div>
+        <div id="disk-pill" class="disk-pill" title="点击前往空间体检">
+          <span class="disk-label">图库空间</span>
+          <span id="disk-free-text" class="disk-value">读取中…</span>
+        </div>
+        <button id="btn-recycle-bin" class="btn btn-ghost btn-sm" title="打开 Windows 回收站">回收站</button>
+        <button id="btn-settings" class="btn btn-ghost btn-sm" title="设置图库路径与偏好">设置</button>
+      </div>
+    </header>
+
+    <!-- 视图 1：图库工作台 -->
+    <main id="view-dashboard" class="view active">
+      <div class="container">
+        <div id="dashboard-banners" class="banners"></div>
+
+        <div class="toolbar-row">
+          <div class="filter-pills" id="batch-filters">
+            <button class="pill active" data-filter="all">全部 <span class="count" id="cnt-all">0</span></button>
+            <button class="pill" data-filter="todo">待选片 <span class="count" id="cnt-todo">0</span></button>
+            <button class="pill" data-filter="picked">待修 / 已精选 <span class="count" id="cnt-picked">0</span></button>
+            <button class="pill" data-filter="done">仅JPG / 已出片 <span class="count" id="cnt-done">0</span></button>
+          </div>
+          <div class="toolbar-actions">
+            <input id="batch-search" class="input input-sm" type="search" placeholder="搜索批次名或日期…" />
+            <button id="btn-refresh-dashboard" class="btn btn-ghost btn-sm">刷新</button>
+            <button id="btn-go-import" class="btn btn-primary btn-sm">+ 导入新照片</button>
+          </div>
+        </div>
+
+        <div id="batch-grid" class="batch-grid"></div>
+        <div id="batch-empty" class="empty-state hidden">
+          <div class="empty-title">还没有拍摄批次</div>
+          <div class="empty-desc">插上存储卡，点右上角「+ 导入新照片」，照片会自动按日期建好文件夹。</div>
+          <button id="btn-empty-import" class="btn btn-primary">去导入照片</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- 视图 1.5：相册与成片（成片画廊 + 旅游回忆相册） -->
+    <main id="view-gallery" class="view">
+      <div class="container">
+        <div class="toolbar-row">
+          <div class="seg-group gallery-subtabs" id="gallery-subtabs">
+            <button class="seg active" data-gsub="exports">成片画廊</button>
+            <button class="seg" data-gsub="memories">回忆相册</button>
+          </div>
+          <div id="gallery-top-actions" class="toolbar-actions"></div>
+        </div>
+
+        <!-- 子视图 A：成片画廊 -->
+        <section id="gallery-exports-pane">
+          <div class="toolbar-row">
+            <div class="filter-pills" id="exports-folders"></div>
+            <div class="toolbar-actions">
+              <input id="exports-search" class="input input-sm" type="search" placeholder="搜索成片文件名…" />
+              <button id="btn-refresh-exports" class="btn btn-ghost btn-sm">刷新</button>
+              <button class="btn btn-secondary btn-sm" data-action="open-lib-dir" data-key="exports">打开「成片」文件夹</button>
+            </div>
+          </div>
+          <div id="exports-summary" class="muted" style="margin-bottom:12px;"></div>
+          <div id="exports-grid" class="photo-grid"></div>
+          <div id="exports-empty" class="empty-state hidden">
+            <div class="empty-title">「成片」文件夹里还没有导出照片</div>
+            <div class="empty-desc">在 Lightroom 修图后导出到图库的「成片」目录，这里就会自动展示并支持「原片 vs 成品」对比。</div>
+          </div>
+        </section>
+
+        <!-- 子视图 B：回忆相册 -->
+        <section id="gallery-memories-pane" class="hidden">
+          <div id="memories-list-wrap">
+            <div class="toolbar-row">
+              <div class="muted" id="memories-summary">整趟旅游的完整 JPG 相册（留念图 + 精修成品），支持一键轻度瘦身打包成 ZIP</div>
+              <div class="toolbar-actions">
+                <button id="btn-open-backfill" class="btn btn-secondary btn-sm">从原片补建旧批次回忆</button>
+                <button id="btn-refresh-memories" class="btn btn-ghost btn-sm">刷新</button>
+                <button class="btn btn-ghost btn-sm" data-action="open-lib-dir" data-key="memories">打开「回忆」文件夹</button>
+              </div>
+            </div>
+            <div id="memories-grid" class="batch-grid"></div>
+            <div id="memories-empty" class="empty-state hidden">
+              <div class="empty-title">还没有旅游回忆相册</div>
+              <div class="empty-desc">下次选片结算时会自动归档到这里；也可以点上方「从原片补建旧批次回忆」把以前的批次一键分出来。</div>
+              <button id="btn-empty-backfill" class="btn btn-primary" data-action="open-backfill-modal">一键补建旧批次回忆</button>
+            </div>
+          </div>
+
+          <div id="memory-detail-wrap" class="hidden">
+            <div class="mem-detail-head card panel">
+              <div class="mem-head-left">
+                <button id="btn-mem-back" class="btn btn-ghost btn-sm">← 全部回忆相册</button>
+                <div>
+                  <h2 id="mem-detail-title">回忆相册</h2>
+                  <div id="mem-detail-sub" class="muted"></div>
+                </div>
+              </div>
+              <div class="toolbar-actions">
+                <button id="btn-mem-sync" class="btn btn-secondary btn-sm">一键同步成片</button>
+                <button id="btn-mem-add" class="btn btn-secondary btn-sm">+ 手动加入成品</button>
+                <button id="btn-mem-pack" class="btn btn-amber btn-sm">瘦身打包 ZIP</button>
+                <button id="btn-mem-open" class="btn btn-ghost btn-sm">打开文件夹</button>
+              </div>
+            </div>
+
+            <div id="mem-zips-bar" class="zip-bar hidden"></div>
+
+            <div class="toolbar-row">
+              <div class="filter-pills" id="mem-role-filters"></div>
+              <div class="muted" id="mem-role-hint">点击任意照片可全屏放大欣赏；精修成品支持一键对比原片</div>
+            </div>
+
+            <div id="memory-photos-grid" class="photo-grid"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- 视图 2：导入向导 -->
+    <main id="view-import" class="view">
+      <div class="container narrow">
+        <div class="wizard-steps">
+          <div class="wstep active" data-step="1"><span>1</span> 选择来源</div>
+          <div class="wstep-line"></div>
+          <div class="wstep" data-step="2"><span>2</span> 选择日期与命名</div>
+          <div class="wstep-line"></div>
+          <div class="wstep" data-step="3"><span>3</span> 导入完成</div>
+        </div>
+
+        <section class="card panel">
+          <div class="panel-head">
+            <div>
+              <h2>从哪里导入照片</h2>
+              <p class="muted">插上相机存储卡会自动显示在下方，也可以添加任意电脑文件夹</p>
+            </div>
+            <button id="btn-refresh-cards" class="btn btn-ghost btn-sm">刷新存储卡</button>
+          </div>
+
+          <div id="import-cards" class="card-chips"></div>
+
+          <div class="source-bar">
+            <div id="import-sources" class="source-pills"></div>
+            <button id="btn-add-source" class="btn btn-secondary btn-sm">+ 添加文件夹…</button>
+          </div>
+
+          <details class="advanced-box">
+            <summary>高级设置（复制/移动、校验、同天拆分、时区修正、第二份备份）</summary>
+            <div class="adv-grid">
+              <label class="chk"><input type="checkbox" id="imp-copy" checked /> 复制模式（保留卡上原文件）</label>
+              <label class="chk"><input type="checkbox" id="imp-verify" checked /> 复制后指纹校验</label>
+              <label class="chk"><input type="checkbox" id="imp-rename" /> 统一改名为拍摄时间序号</label>
+              <label class="field-inline">
+                <span>同天间隔超过</span>
+                <input type="number" id="imp-gap" class="input input-xs" value="4" min="0" max="24" step="1" />
+                <span>小时拆成 _02（0 不拆）</span>
+              </label>
+              <label class="field-inline">
+                <span>相机时钟修正</span>
+                <input type="number" id="imp-tz" class="input input-xs" value="0" min="-12" max="14" step="0.5" />
+                <span>小时</span>
+              </label>
+              <div class="field-inline full-span">
+                <span>另外备份到：</span>
+                <input type="text" id="imp-backup" class="input input-sm flex1" placeholder="可选：另一块硬盘的备份目录" />
+                <button id="btn-pick-backup" class="btn btn-ghost btn-sm">浏览…</button>
+              </div>
+            </div>
+          </details>
+
+          <div class="panel-foot">
+            <span class="muted">目标位置：<code id="imp-dst-label"></code>（按年份和拍摄日自动建夹）</span>
+            <button id="btn-scan-import" class="btn btn-primary">扫描并预览照片</button>
+          </div>
+        </section>
+
+        <section id="import-preview-panel" class="card panel hidden">
+          <div class="panel-head">
+            <div>
+              <h2>选择要导入的拍摄日期与批次</h2>
+              <p id="imp-preview-summary" class="muted"></p>
+            </div>
+            <button id="btn-exec-import" class="btn btn-primary">开始导入</button>
+          </div>
+          <div id="imp-select-bar" class="imp-select-bar"></div>
+          <div id="import-groups" class="imp-groups"></div>
+        </section>
+
+        <section id="import-done-panel" class="card panel hidden">
+          <div class="done-box">
+            <div class="done-icon">✓</div>
+            <h2>导入完成</h2>
+            <pre id="imp-done-summary" class="done-summary"></pre>
+            <div id="imp-done-actions" class="done-actions"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- 视图 3：沉浸式选片室 -->
+    <main id="view-cull" class="view cull-view">
+      <div class="cull-topbar">
+        <div class="cull-top-left">
+          <button id="btn-cull-back" class="btn btn-ghost btn-sm">← 工作台</button>
+          <div class="cull-title-wrap">
+            <span id="cull-batch-name" class="cull-title">选片室</span>
+            <span id="cull-counters" class="cull-counters"></span>
+          </div>
+        </div>
+        <div class="cull-top-center">
+          <div class="seg-group" id="cull-filter-group">
+            <button class="seg active" data-cfilter="all">全部</button>
+            <button class="seg" data-cfilter="unmarked">未标</button>
+            <button class="seg" data-cfilter="pick">已标精修</button>
+            <button class="seg" data-cfilter="jpg">只留JPG</button>
+            <button class="seg" data-cfilter="trash">废片</button>
+            <button class="seg" data-cfilter="burst">连拍</button>
+          </div>
+          <div class="seg-group" id="cull-mode-group">
+            <button class="seg active" data-cmode="loupe">大图</button>
+            <button class="seg" data-cmode="compare" title="快捷键 C">并排对比 C</button>
+            <button class="seg" data-cmode="grid" title="快捷键 G">网格 G</button>
+          </div>
+        </div>
+        <div class="cull-top-right">
+          <div class="menu-wrap">
+            <button id="btn-xmp-menu" class="btn btn-ghost btn-sm" title="XMP 星标侧车互通（读取/写入 .xmp）">XMP ▾</button>
+            <div id="xmp-dropdown" class="dropdown-menu top-drop hidden">
+              <button type="button" class="dropdown-item" id="btn-import-xmp" data-action="import-xmp">读取 .xmp 星标预填三分类</button>
+              <button type="button" class="dropdown-item" data-action="export-xmp">把当前三分类批量写入 .xmp</button>
+            </div>
+          </div>
+          <button id="btn-cull-open-dir" class="btn btn-ghost btn-sm" title="打开本批原片文件夹">目录</button>
+          <button id="btn-toggle-info" class="btn btn-ghost btn-sm active" title="参数与直方图 (I)">参数 I</button>
+          <button id="btn-toggle-clip" class="btn btn-ghost btn-sm" title="高光/暗部溢出警告 (O)">过曝 O</button>
+          <button id="btn-calc-sharpness" class="btn btn-ghost btn-sm" title="纯本地计算连拍全图清晰度排名">连拍锐度</button>
+          <button id="btn-open-settle" class="btn btn-amber btn-sm">完成并结算</button>
+        </div>
+      </div>
+
+      <!-- 主看图区域 -->
+      <div class="cull-stage">
+        <!-- 单张大图模式 -->
+        <div id="cull-loupe" class="loupe-stage active">
+          <div id="loupe-viewport" class="loupe-viewport">
+            <img id="loupe-img" class="loupe-img" alt="" draggable="false" />
+            <canvas id="loupe-clip-canvas" class="clip-canvas hidden"></canvas>
+            <div id="loupe-mark-badge" class="loupe-mark-badge hidden"></div>
+            <div id="loupe-burst-badge" class="loupe-burst-badge hidden"></div>
+            <div id="loupe-zoom-hint" class="loupe-zoom-hint hidden"></div>
+            <button id="btn-prev-photo" class="stage-arrow left" title="上一张 (←)">‹</button>
+            <button id="btn-next-photo" class="stage-arrow right" title="下一张 (→)">›</button>
+          </div>
+          <aside id="loupe-hud" class="hud-panel">
+            <div id="hud-filename" class="hud-file"></div>
+            <div id="hud-rating" class="hud-rating"></div>
+            <div id="hud-exif" class="hud-exif"></div>
+            <div class="hud-hist-wrap">
+              <canvas id="hud-hist-canvas" width="240" height="84"></canvas>
+              <div id="hud-clip-stats" class="hud-clip-stats"></div>
+            </div>
+            <div id="hud-advice" class="hud-advice hidden"></div>
+            <div id="hud-badges" class="hud-badges"></div>
+          </aside>
+        </div>
+
+        <!-- 并排同步对比模式 -->
+        <div id="cull-compare" class="compare-stage hidden">
+          <div class="compare-bar">
+            <span id="compare-hint" class="muted">按住 Ctrl+滚轮 同步放大（拖拽同步平移） · 放大后可测当前视野 1:1 原像素锐度</span>
+            <div class="compare-actions">
+              <button id="btn-compare-roi-sharp" class="btn btn-primary btn-xs" title="对当前放大视野做 1:1 原像素锐度对比">测当前视野锐度</button>
+              <button id="btn-compare-100" class="btn btn-secondary btn-xs">100% 像素</button>
+              <button id="btn-compare-reset" class="btn btn-ghost btn-xs">适应窗口</button>
+              <button id="btn-compare-exit" class="btn btn-ghost btn-xs">退出对比 (C)</button>
+            </div>
+          </div>
+          <div id="compare-grid" class="compare-grid"></div>
+        </div>
+
+        <!-- 缩略图网格模式 -->
+        <div id="cull-grid" class="grid-stage hidden">
+          <div class="grid-toolbar">
+            <span class="muted">勾选 2~4 张后点「并排对比」，或按场景分段跳看与批量处理</span>
+            <div>
+              <button id="btn-grid-compare" class="btn btn-secondary btn-xs">对比勾选 (<span id="grid-sel-cnt">0</span>)</button>
+              <button id="btn-grid-clear" class="btn btn-ghost btn-xs">清空勾选</button>
+            </div>
+          </div>
+          <div id="cull-scene-bar" class="scene-bar hidden"></div>
+          <div id="grid-items" class="thumb-grid"></div>
+        </div>
+      </div>
+
+      <!-- 底部胶片条 + 防忘操作小抄栏 -->
+      <div class="cull-bottom">
+        <div id="filmstrip" class="filmstrip"></div>
+        <div class="cull-actionbar">
+          <div class="cull-three-btns">
+            <button class="cull-btn pick" data-mark="pick">
+              <kbd>1 / P</kbd>
+              <div>
+                <strong>精修</strong>
+                <small>标记进精选（未标结算可选）</small>
+              </div>
+            </button>
+            <button class="cull-btn jpg" data-mark="jpg">
+              <kbd>2 / J</kbd>
+              <div>
+                <strong>只留 JPG</strong>
+                <small>留 JPG，删 RAW</small>
+              </div>
+            </button>
+            <button class="cull-btn trash" data-mark="trash">
+              <kbd>3 / X</kbd>
+              <div>
+                <strong>废片</strong>
+                <small>全删进回收站</small>
+              </div>
+            </button>
+          </div>
+          <div class="cull-helper-chips">
+            <div id="cull-star-bar" class="star-bar" title="XMP 独立打星：点击或按 Shift+1~5（Shift+0 清星）"></div>
+            <button id="btn-cull-burst-best" class="chip-btn" title="连拍组内保留当前张，其余标废片 (B)">B 连拍留这张</button>
+            <button id="btn-cull-unmark" class="chip-btn" title="取消当前标记 (0)">0 清除标记</button>
+            <button id="btn-cull-undo" class="chip-btn" title="撤销上一步 (Z)">Z 撤销</button>
+            <button id="btn-cull-zoom" class="chip-btn" title="适应窗口 / 100% 切换 (Space / 双击)">Space 100%</button>
+            <button id="btn-cull-ext" class="chip-btn" title="用外部看图软件打开当前图 (H)">H 外部看图</button>
+            <label class="chk-mini"><input type="checkbox" id="chk-auto-next" checked /> 标完自动下一张</label>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 视图 4：拍照统计 -->
+    <main id="view-stats" class="view">
+      <div class="container">
+        <div class="toolbar-row">
+          <div class="filter-pills" id="stats-years">
+            <button class="pill active" data-year="all">全部年份</button>
+          </div>
+          <div class="toolbar-actions">
+            <span class="muted" id="stats-note">基于原片库本地 EXIF 统计（已按快门次数去重）</span>
+            <button id="btn-stats-refresh" class="btn btn-secondary btn-sm">重新扫描统计</button>
+          </div>
+        </div>
+
+        <div id="stats-kpis" class="stats-row"></div>
+
+        <section class="card panel">
+          <div class="panel-head">
+            <div>
+              <h2>每月拍摄量</h2>
+              <p class="muted">按拍摄月份统计快门次数（RAW+JPG 双拍算 1 次快门）</p>
+            </div>
+          </div>
+          <div id="stats-monthly" class="month-bars"></div>
+        </section>
+
+        <div class="stats-two-col">
+          <section class="card panel">
+            <h2>常用相机机身</h2>
+            <div id="stats-cameras" class="hbar-list"></div>
+          </section>
+          <section class="card panel">
+            <h2>常用镜头（含 Nikon MakerNote）</h2>
+            <div id="stats-lenses" class="hbar-list"></div>
+          </section>
+          <section class="card panel">
+            <h2>最爱焦段分布（按等效 35mm）</h2>
+            <div id="stats-focals" class="hbar-list"></div>
+          </section>
+          <section class="card panel">
+            <h2>高频精确焦段 Top 8</h2>
+            <div id="stats-top-focals" class="hbar-list"></div>
+          </section>
+          <section class="card panel">
+            <h2>光圈分布</h2>
+            <div id="stats-apertures" class="hbar-list"></div>
+          </section>
+          <section class="card panel">
+            <h2>感光度 ISO 分布</h2>
+            <div id="stats-iso" class="hbar-list"></div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- 视图 5：空间体检与 RAW 清理 -->
+    <main id="view-health" class="view">
+      <div class="container">
+        <div id="health-cards" class="stats-row"></div>
+
+        <div id="health-alerts" class="banners"></div>
+
+        <section class="card panel">
+          <div class="panel-head">
+            <div>
+              <h2>孤立 RAW 清理（JPG 已删掉、只剩占空间的 RAW）</h2>
+              <p class="muted">纯 RAW 拍摄永远受保护不会被删；默认支持逐行勾选、移入回收站</p>
+            </div>
+            <div class="toolbar-actions">
+              <label class="chk-mini"><input type="checkbox" id="cln-global" checked /> 全库找同名 JPG（防误删）</label>
+              <label class="chk-mini"><input type="checkbox" id="cln-untracked" /> 包含无台账老照片</label>
+              <button id="btn-clean-scan" class="btn btn-primary btn-sm">扫描孤立 RAW</button>
+            </div>
+          </div>
+
+          <div id="clean-toolbar" class="clean-bar hidden">
+            <div class="clean-sel-btns">
+              <button id="btn-cln-all" class="btn btn-ghost btn-xs">全选</button>
+              <button id="btn-cln-none" class="btn btn-ghost btn-xs">全不选</button>
+              <span id="clean-sel-summary" class="muted"></span>
+            </div>
+            <div class="clean-exec-btns">
+              <select id="cln-mode" class="input input-xs">
+                <option value="recycle">移到回收站（推荐）</option>
+                <option value="delete">永久删除（慎用）</option>
+              </select>
+              <button id="btn-clean-exec" class="btn btn-danger btn-sm">清理勾选文件</button>
+            </div>
+          </div>
+
+          <div id="clean-list" class="clean-list"></div>
+
+          <details class="advanced-box">
+            <summary>台账维护（第一次接管老图库或手动搬过文件后使用）</summary>
+            <div class="maint-row">
+              <p class="muted">扫描整个图库，记录哪些 RAW 有同名 JPG、哪些是纯 RAW（不删任何照片）。</p>
+              <button id="btn-clean-baseline" class="btn btn-secondary btn-sm">同步 / 重建基线</button>
+            </div>
+          </details>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- 全屏暗色画廊灯箱 -->
+  <div id="gallery-lightbox" class="lightbox hidden">
+    <div class="lb-topbar">
+      <div class="lb-left">
+        <span id="lb-title" class="lb-title"></span>
+        <span id="lb-role" class="role-badge hidden"></span>
+      </div>
+      <div class="lb-actions">
+        <button id="lb-compare-btn" class="btn btn-secondary btn-sm hidden" title="快捷键 \">原片 vs 成品对比 (\)</button>
+        <button id="lb-add-mem-btn" class="btn btn-secondary btn-sm hidden">加入回忆相册</button>
+        <button id="lb-zoom-btn" class="btn btn-ghost btn-sm" title="切换 100% (Space)">100% 缩放</button>
+        <button id="lb-ext-btn" class="btn btn-ghost btn-sm">外部看图</button>
+        <button id="lb-dir-btn" class="btn btn-ghost btn-sm">打开目录</button>
+        <button id="lb-close-btn" class="btn btn-ghost btn-sm" title="关闭 (Esc)">✕ 关闭</button>
+      </div>
+    </div>
+    <div id="lb-viewport" class="lb-viewport">
+      <img id="lb-img" class="lb-img" alt="" draggable="false" />
+      <div id="lb-compare-pill" class="lb-compare-pill hidden"></div>
+      <div id="lb-zoom-hint" class="loupe-zoom-hint hidden"></div>
+      <button id="lb-prev" class="stage-arrow left" title="上一张 (←)">‹</button>
+      <button id="lb-next" class="stage-arrow right" title="下一张 (→)">›</button>
+    </div>
+    <div id="lb-foot" class="lb-foot"></div>
+  </div>
+
+  <!-- 通用弹窗遮罩 -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-box" class="modal-box">
+      <div class="modal-head">
+        <h3 id="modal-title"></h3>
+        <button id="modal-close" class="btn btn-ghost btn-xs">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-foot" class="modal-foot"></div>
+    </div>
+  </div>
+
+  <!-- 进度条浮层 -->
+  <div id="progress-overlay" class="progress-overlay hidden">
+    <div class="progress-card">
+      <div class="spinner"></div>
+      <div id="progress-title" class="progress-title">正在处理…</div>
+      <div id="progress-text" class="progress-text">请稍候</div>
+    </div>
+  </div>
+
+  <div id="toast-box" class="toast-box"></div>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

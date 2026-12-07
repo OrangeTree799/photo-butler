@@ -1,0 +1,3 @@
+# Photo Butler runtime dependencies (pure CLI & basic EXIF/SQLite use stdlib only)
+Pillow>=10.0.0
+numpy>=1.26.0
