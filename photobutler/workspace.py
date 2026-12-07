@@ -90,7 +90,7 @@ def _export_stems(exports_dir: Path) -> set[str]:
     stems: set[str] = set()
     if not exports_dir.is_dir():
         return stems
-    for dirpath, dirnames, filenames in os.walk(exports_dir):
+    for _dirpath, dirnames, filenames in os.walk(exports_dir):
         dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in media.SKIP_DIRS]
         for fname in filenames:
             ext = os.path.splitext(fname)[1].lower()
@@ -1124,9 +1124,9 @@ def library_health(library_root: str | Path, batches: list[dict] | None = None) 
     probe_path = root if root.exists() else root.parent
     try:
         usage = shutil.disk_usage(str(probe_path))
-        total_b, used_b, free_b = usage.total, usage.used, usage.free
+        total_b, free_b = usage.total, usage.free
     except OSError:
-        total_b = used_b = free_b = 0
+        total_b = free_b = 0
 
     batches = batches if batches is not None else list_batches(library_root)
     empty_batches = [
