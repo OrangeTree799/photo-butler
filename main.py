@@ -26,8 +26,20 @@ def log(message: str) -> None:
         pass
 
 
+def _ensure_utf8_stdio() -> None:
+    """在非 UTF-8 控制台（如英文 Windows cp1252）下安全输出中文，避免 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
 def run_check() -> int:
     """控制台自检：python main.py --check"""
+    _ensure_utf8_stdio()
     print("照片管家 · 环境检查")
     print("Python :", sys.version.replace("\n", " "))
     print("解释器 :", sys.executable)
@@ -128,6 +140,7 @@ def _show_fatal_dialog(detail: str, log_path: Path) -> None:
 
 
 def main() -> None:
+    _ensure_utf8_stdio()
     log(f"start python={sys.version.split()[0]} cwd={os.getcwd()} argv={sys.argv}")
     if "--check" in sys.argv:
         raise SystemExit(run_check())

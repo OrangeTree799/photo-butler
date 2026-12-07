@@ -1779,5 +1779,25 @@ class TestKeepaliveAndAutoExit(unittest.TestCase):
             server.server_close()
 
 
+class TestCliEntrypoint(unittest.TestCase):
+    def test_main_check_handles_cp1252_console(self):
+        import subprocess
+
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "cp1252"
+        env.pop("PYTHONUTF8", None)
+        res = subprocess.run(
+            [sys.executable, str(BASE / "main.py"), "--check"],
+            cwd=str(BASE),
+            env=env,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", errors="replace"))
+        out = res.stdout.decode("utf-8", errors="replace")
+        self.assertIn("环境检查", out)
+        self.assertIn("检查完成", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
