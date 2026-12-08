@@ -4,7 +4,7 @@
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-2ea44f?style=flat-square)
 ![Offline](https://img.shields.io/badge/Network-100%25%20Offline-d97706?style=flat-square)
-![Version](https://img.shields.io/badge/Release-v1.0.0-f59e0b?style=flat-square)
+![Version](https://img.shields.io/badge/Release-v1.0.1-f59e0b?style=flat-square)
 
 面向 **RAW+JPG 摄影爱好者** 的 Windows 本地存储治理与工作流管家。  
 不联网、不上传云端、不锁死私有目录；把「**插卡导入 → 核实删卡 → 极速选片 → 零空间硬链接精选 → 旅游回忆相册 → 台账保护清理孤立 RAW**」串联成一个**省硬盘、不误删**的本地闭环。
@@ -81,7 +81,7 @@
 ## 快速开始
 
 ### 方式一：下载绿色便携版（推荐普通用户，无需安装 Python）
-1. 前往本仓库 [Releases](https://github.com/OrangeTree799/photo-butler/releases) 下载最新的 `PhotoButler-v1.0.0-win64-portable.zip`；
+1. 前往本仓库 [Releases](https://github.com/OrangeTree799/photo-butler/releases) 下载最新的 `PhotoButler-v1.0.1-win64-portable.zip`；
 2. 解压到任意普通目录（建议避开需要管理员权限的系统目录如 `C:\Program Files`），双击 `PhotoButler.exe` 即可打开独立暗色窗口；
 3. **关于 Windows SmartScreen 提示**：由于开源个人工具未购买商业代码签名证书，首次运行可能弹出“Windows 已保护你的电脑”，点击 **「更多信息 → 仍要运行」** 即可（压缩包由本仓库 GitHub Actions 从公开源码自动构建）。
 

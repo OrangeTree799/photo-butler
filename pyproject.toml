@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "photo-butler"
-version = "1.0.0"
+version = "1.0.1"
 description = "Local-first Windows photo workflow manager for RAW+JPG photo enthusiasts: date-based import, ledger-protected orphan RAW cleanup, hardlink picking, and memory album slim packing."
 readme = "README.md"
 license = { text = "MIT" }
