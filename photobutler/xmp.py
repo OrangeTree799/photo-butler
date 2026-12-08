@@ -106,41 +106,6 @@ def read_xmp_meta(photo_path: str | Path, sidecar: Path | None = None) -> dict |
         return None
     return read_xmp_file(target)
 
-    rating: int | None = None
-    label: str = ""
-    try:
-        root = ET.fromstring(text)
-        rating_attr = f"{{{XMP_NS}}}Rating"
-        label_attr = f"{{{XMP_NS}}}Label"
-        for elem in root.iter():
-            if rating is None:
-                if rating_attr in elem.attrib:
-                    rating = _parse_rating(elem.attrib.get(rating_attr))
-                elif elem.tag == rating_attr and elem.text:
-                    rating = _parse_rating(elem.text)
-            if not label:
-                if label_attr in elem.attrib:
-                    label = str(elem.attrib.get(label_attr) or "").strip()
-                elif elem.tag == label_attr and elem.text:
-                    label = elem.text.strip()
-            if rating is not None and label:
-                break
-    except ET.ParseError:
-        m_rate = re.search(r'(?:xmp|xap):Rating\s*=\s*["\'](-?\d+)["\']', text)
-        if m_rate:
-            rating = _parse_rating(m_rate.group(1))
-        m_lbl = re.search(r'(?:xmp|xap):Label\s*=\s*["\']([^"\']+)["\']', text)
-        if m_lbl:
-            label = m_lbl.group(1).strip()
-
-    if rating is None and not label:
-        return None
-    return {
-        "path": str(sidecar),
-        "rating": rating,
-        "label": label,
-    }
-
 
 def suggest_mark_from_xmp(meta: dict | None) -> str | None:
     """把 XMP Rating / Label 映射为照片管家三分类标记：pick / jpg / trash。"""
