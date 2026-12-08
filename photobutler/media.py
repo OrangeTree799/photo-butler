@@ -31,10 +31,10 @@ SKIP_DIRS = frozenset({
     ".git", "node_modules", "__pycache__",
 })
 
-# 有界线程安全 LRU 缓存：(路径, 大小, 修改时间) -> ExifInfo|None
+# 有界线程安全 LRU 缓存：(路径, 大小, 修改时间ns) -> ExifInfo|None
 _EXIF_CACHE_LIMIT = 20000
 _exif_cache_lock = threading.Lock()
-_exif_cache: OrderedDict[tuple[str, int, float], ExifInfo | None] = OrderedDict()
+_exif_cache: OrderedDict[tuple[str, int, int], ExifInfo | None] = OrderedDict()
 
 
 def classify(path: str | Path) -> str:
@@ -55,13 +55,21 @@ def stem_key(path: str | Path) -> str:
     return Path(path).stem.lower()
 
 
-def file_exif(path: str | Path) -> ExifInfo | None:
+def file_exif(
+    path: str | Path,
+    *,
+    size: int | None = None,
+    mtime_ns: int | None = None,
+) -> ExifInfo | None:
     p = Path(path)
-    try:
-        st = p.stat()
-    except OSError:
-        return None
-    key = (os.path.normcase(str(p)), st.st_size, st.st_mtime)
+    if size is None or mtime_ns is None:
+        try:
+            st = p.stat()
+            size = st.st_size
+            mtime_ns = st.st_mtime_ns
+        except OSError:
+            return None
+    key = (os.path.normcase(str(p)), int(size), int(mtime_ns))
     with _exif_cache_lock:
         if key in _exif_cache:
             _exif_cache.move_to_end(key)
@@ -118,17 +126,25 @@ def _dt_from_name(name: str) -> datetime | None:
     return None
 
 
-def make_item(path: str | Path, with_exif: bool = True) -> FileItem | None:
+def make_item(
+    path: str | Path,
+    with_exif: bool = True,
+    *,
+    stat_res: os.stat_result | None = None,
+) -> FileItem | None:
     p = Path(path)
-    try:
-        st = p.stat()
-    except OSError:
-        return None
+    if stat_res is None:
+        try:
+            st = p.stat()
+        except OSError:
+            return None
+    else:
+        st = stat_res
     kind = classify(p)
     mtime = datetime.fromtimestamp(st.st_mtime)
     item = FileItem(path=p, size=st.st_size, kind=kind, mtime=mtime)
     if with_exif and kind in (KIND_RAW, KIND_KEEPER):
-        info = file_exif(p)
+        info = file_exif(p, size=st.st_size, mtime_ns=st.st_mtime_ns)
         if info and info.dt:
             item.exif = info
             item.taken = info.dt

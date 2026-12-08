@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -373,6 +375,204 @@ def _detect_bracket_group(group_shots: list[dict]) -> tuple[bool, str]:
     return False, ""
 
 
+def _scan_batch_entries(
+    batch_dir: Path,
+) -> tuple[dict[tuple[str, str], dict], dict[tuple[str, str], Path]]:
+    """单次 os.scandir 递归扫描批次目录，同时构建照片分组与 .xmp 侧车映射。"""
+    grouped: dict[tuple[str, str], dict] = {}
+    xmp_map: dict[tuple[str, str], Path] = {}
+    if not batch_dir.is_dir():
+        return grouped, xmp_map
+
+    stack: list[Path] = [batch_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        dir_key = os.path.normcase(str(cur))
+        subdirs: list[Path] = []
+        for entry in entries:
+            name = entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if name.startswith(".") or name in media.SKIP_DIRS:
+                    continue
+                if name.lower() == "output" and cur != batch_dir:
+                    continue
+                subdirs.append(Path(entry.path))
+                continue
+
+            stem, ext = os.path.splitext(name)
+            ext_low = ext.lower()
+            stem_low = stem.lower()
+            if ext_low == ".xmp":
+                xmp_map.setdefault((dir_key, stem_low), Path(entry.path))
+                continue
+
+            p = Path(entry.path)
+            kind = media.classify(p)
+            if kind not in (media.KIND_KEEPER, media.KIND_RAW):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                size = st.st_size
+                mtime_ns = st.st_mtime_ns
+            except OSError:
+                st = None
+                size = 0
+                mtime_ns = 0
+
+            gkey = (dir_key, stem_low)
+            rec = grouped.get(gkey)
+            if rec is None:
+                rec = {
+                    "key": _shot_key(batch_dir, cur, stem),
+                    "dir_key": dir_key,
+                    "stem": stem,
+                    "stem_low": stem_low,
+                    "jpg": None,
+                    "raw": None,
+                    "jpg_size": 0,
+                    "raw_size": 0,
+                    "jpg_mtime_ns": 0,
+                    "raw_mtime_ns": 0,
+                    "jpg_stat": None,
+                    "raw_stat": None,
+                }
+                grouped[gkey] = rec
+            if kind == media.KIND_KEEPER:
+                if rec["jpg"] is None:
+                    rec["jpg"] = p
+                    rec["jpg_size"] = size
+                    rec["jpg_mtime_ns"] = mtime_ns
+                    rec["jpg_stat"] = st
+            else:
+                if rec["raw"] is None:
+                    rec["raw"] = p
+                    rec["raw_size"] = size
+                    rec["raw_mtime_ns"] = mtime_ns
+                    rec["raw_stat"] = st
+        for sub in reversed(subdirs):
+            stack.append(sub)
+    return grouped, xmp_map
+
+
+def _batch_exif_cache_path(library_root: str | Path, batch_dir: Path) -> Path:
+    digest = hashlib.sha1(os.path.normcase(str(batch_dir.resolve())).encode("utf-8")).hexdigest()[:20]
+    return cache_dir(library_root) / "exif_batches" / f"{digest}.json"
+
+
+def _load_batch_exif_cache(cache_path: Path) -> dict[str, dict]:
+    if not cache_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("v") == 1 and isinstance(raw.get("entries"), dict):
+            return raw["entries"]
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _save_batch_exif_cache(cache_path: Path, entries: dict[str, dict]) -> None:
+    try:
+        atomic_write_json(cache_path, {"v": 1, "entries": entries})
+    except OSError:
+        pass
+
+
+def _empty_exif_dict() -> dict:
+    return {
+        "camera": "",
+        "lens": "",
+        "focal": "",
+        "focal35": "",
+        "focal_display": "",
+        "fnumber": "",
+        "exposure": "",
+        "iso": 0,
+        "exposure_program": "",
+        "metering_mode": "",
+        "exposure_bias": "",
+        "white_balance": "",
+        "flash": "",
+        "width": 0,
+        "height": 0,
+        "orientation": 1,
+    }
+
+
+def _exif_to_shot_dict(info) -> dict:
+    if not info:
+        return _empty_exif_dict()
+    return {
+        "camera": info.camera,
+        "lens": info.lens,
+        "focal": info.focal or info.focal35,
+        "focal35": info.focal35,
+        "focal_display": info.focal_display,
+        "fnumber": info.fnumber,
+        "exposure": info.exposure,
+        "iso": info.iso,
+        "exposure_program": info.exposure_program,
+        "metering_mode": info.metering_mode,
+        "exposure_bias": info.exposure_bias,
+        "white_balance": info.white_balance,
+        "flash": info.flash,
+        "width": info.width,
+        "height": info.height,
+        "orientation": info.orientation,
+    }
+
+
+def _shot_sig(rec: dict) -> list:
+    jpg: Path | None = rec["jpg"]
+    raw: Path | None = rec["raw"]
+    primary = jpg or raw
+    prim_size = rec["jpg_size"] if jpg else rec["raw_size"]
+    prim_mtime = rec["jpg_mtime_ns"] if jpg else rec["raw_mtime_ns"]
+    return [
+        os.path.normcase(str(primary)) if primary else "",
+        int(prim_size),
+        int(prim_mtime),
+        os.path.normcase(str(raw)) if raw else "",
+        int(rec["raw_size"]) if raw else 0,
+        int(rec["raw_mtime_ns"]) if raw else 0,
+    ]
+
+
+def _resolve_shot_meta(rec: dict) -> tuple[str, list, float, str, str, dict]:
+    jpg: Path | None = rec["jpg"]
+    raw: Path | None = rec["raw"]
+    primary = jpg or raw
+    prim_stat = rec["jpg_stat"] if jpg else rec["raw_stat"]
+    item = media.make_item(primary, with_exif=True, stat_res=prim_stat) if primary else None
+    info = item.exif if item else None
+    if (not info or not info.dt) and raw and jpg:
+        raw_info = media.file_exif(
+            raw,
+            size=rec["raw_size"] if rec["raw_stat"] is not None else None,
+            mtime_ns=rec["raw_mtime_ns"] if rec["raw_stat"] is not None else None,
+        )
+        if raw_info and raw_info.dt:
+            info = raw_info
+    taken = (info.dt if info and info.dt else None) or (item.taken if item else datetime.now())
+    return (
+        rec["key"],
+        _shot_sig(rec),
+        taken.timestamp(),
+        taken.strftime("%Y-%m-%d %H:%M:%S"),
+        taken.strftime("%H:%M:%S"),
+        _exif_to_shot_dict(info),
+    )
+
+
 def _build_shots(
     library_root: str | Path,
     batch_dir: Path,
@@ -384,52 +584,66 @@ def _build_shots(
     picked_stems = _picked_stems_in_dir(picked_dir)
     export_stems = _export_stems(dirs["exports"])
 
-    grouped: dict[tuple[str, str], dict] = {}
-    for p in _scan_batch_files(batch_dir):
-        kind = media.classify(p)
-        if kind not in (media.KIND_KEEPER, media.KIND_RAW):
-            continue
-        gkey = (os.path.normcase(str(p.parent)), p.stem.lower())
-        rec = grouped.get(gkey)
-        if rec is None:
-            rec = {
-                "key": _shot_key(batch_dir, p.parent, p.stem),
-                "stem": p.stem,
-                "jpg": None,
-                "raw": None,
-                "jpg_size": 0,
-                "raw_size": 0,
-            }
-            grouped[gkey] = rec
-        try:
-            size = p.stat().st_size
-        except OSError:
-            size = 0
-        if kind == media.KIND_KEEPER:
-            if rec["jpg"] is None:
-                rec["jpg"] = p
-                rec["jpg_size"] = size
+    grouped, xmp_map = _scan_batch_entries(batch_dir)
+    recs = [r for r in grouped.values() if (r["jpg"] or r["raw"]) is not None]
+
+    cache_path = _batch_exif_cache_path(library_root, batch_dir)
+    cached_entries = _load_batch_exif_cache(cache_path)
+    meta_by_key: dict[str, tuple[list, float, str, str, dict]] = {}
+    misses: list[dict] = []
+
+    for rec in recs:
+        sig = _shot_sig(rec)
+        cached = cached_entries.get(rec["key"])
+        if (
+            isinstance(cached, dict)
+            and cached.get("sig") == sig
+            and isinstance(cached.get("exif"), dict)
+            and isinstance(cached.get("taken_ts"), (int, float))
+        ):
+            meta_by_key[rec["key"]] = (
+                sig,
+                float(cached["taken_ts"]),
+                str(cached.get("taken_iso") or ""),
+                str(cached.get("taken_time") or ""),
+                cached["exif"],
+            )
         else:
-            if rec["raw"] is None:
-                rec["raw"] = p
-                rec["raw_size"] = size
+            misses.append(rec)
+
+    if misses:
+        if len(misses) >= 8:
+            workers = min(8, max(2, os.cpu_count() or 4))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                resolved = list(pool.map(_resolve_shot_meta, misses))
+        else:
+            resolved = [_resolve_shot_meta(r) for r in misses]
+        for key, sig, t_ts, t_iso, t_time, exif_dict in resolved:
+            meta_by_key[key] = (sig, t_ts, t_iso, t_time, exif_dict)
+
+    active_keys = {r["key"] for r in recs}
+    if misses or set(cached_entries.keys()) != active_keys:
+        next_cache = {
+            key: {
+                "sig": meta_by_key[key][0],
+                "taken_ts": meta_by_key[key][1],
+                "taken_iso": meta_by_key[key][2],
+                "taken_time": meta_by_key[key][3],
+                "exif": meta_by_key[key][4],
+            }
+            for key in active_keys
+            if key in meta_by_key
+        }
+        _save_batch_exif_cache(cache_path, next_cache)
 
     shots: list[dict] = []
-    for rec in grouped.values():
+    for rec in recs:
         jpg: Path | None = rec["jpg"]
         raw: Path | None = rec["raw"]
-        primary = jpg or raw
-        if primary is None:
-            continue
-        item = media.make_item(primary, with_exif=True)
-        info = item.exif if item else None
-        if (not info or not info.dt) and raw and jpg:
-            raw_info = media.file_exif(raw)
-            if raw_info and raw_info.dt:
-                info = raw_info
-        taken = (info.dt if info and info.dt else None) or (item.taken if item else datetime.now())
-        stem_low = rec["stem"].lower()
-        xmp_meta = (xmp.read_xmp_meta(raw) if raw else None) or (xmp.read_xmp_meta(jpg) if jpg else None)
+        stem_low = rec["stem_low"]
+        _sig, taken_ts, taken_iso, taken_time, exif_dict = meta_by_key[rec["key"]]
+        sidecar = xmp_map.get((rec["dir_key"], stem_low))
+        xmp_meta = xmp.read_xmp_file(sidecar) if sidecar is not None else None
         shots.append({
             "key": rec["key"],
             "stem": rec["stem"],
@@ -439,9 +653,9 @@ def _build_shots(
             "jpg_size": rec["jpg_size"],
             "raw_size": rec["raw_size"],
             "total_size": rec["jpg_size"] + rec["raw_size"],
-            "taken_ts": taken.timestamp(),
-            "taken_iso": taken.strftime("%Y-%m-%d %H:%M:%S"),
-            "taken_time": taken.strftime("%H:%M:%S"),
+            "taken_ts": taken_ts,
+            "taken_iso": taken_iso,
+            "taken_time": taken_time,
             "in_picked": stem_low in picked_stems,
             "in_exports": stem_low in export_stems,
             "xmp_rating": xmp_meta["rating"] if xmp_meta else None,
@@ -450,24 +664,7 @@ def _build_shots(
             "is_bracket": False,
             "bracket_reason": "",
             "scene_id": 1,
-            "exif": {
-                "camera": info.camera if info else "",
-                "lens": info.lens if info else "",
-                "focal": (info.focal or info.focal35) if info else "",
-                "focal35": info.focal35 if info else "",
-                "focal_display": info.focal_display if info else "",
-                "fnumber": info.fnumber if info else "",
-                "exposure": info.exposure if info else "",
-                "iso": info.iso if info else 0,
-                "exposure_program": info.exposure_program if info else "",
-                "metering_mode": info.metering_mode if info else "",
-                "exposure_bias": info.exposure_bias if info else "",
-                "white_balance": info.white_balance if info else "",
-                "flash": info.flash if info else "",
-                "width": info.width if info else 0,
-                "height": info.height if info else 0,
-                "orientation": info.orientation if info else 1,
-            },
+            "exif": exif_dict,
         })
 
     shots.sort(key=lambda s: (s["taken_ts"], s["stem"].lower()))

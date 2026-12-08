@@ -61,6 +61,70 @@ class ExifInfo:
             return f"{self.focal} (等效 {self.focal35})"
         return self.focal
 
+    def to_dict(self) -> dict:
+        return {
+            "dt": self.dt.isoformat() if self.dt else "",
+            "dt_text": self.dt_text,
+            "offset": self.offset,
+            "make": self.make,
+            "model": self.model,
+            "gps": [self.gps[0], self.gps[1]] if self.gps else None,
+            "orientation": self.orientation,
+            "source": self.source,
+            "exposure": self.exposure,
+            "fnumber": self.fnumber,
+            "iso": self.iso,
+            "focal": self.focal,
+            "focal35": self.focal35,
+            "lens": self.lens,
+            "exposure_program": self.exposure_program,
+            "metering_mode": self.metering_mode,
+            "exposure_bias": self.exposure_bias,
+            "white_balance": self.white_balance,
+            "flash": self.flash,
+            "width": self.width,
+            "height": self.height,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ExifInfo":
+        dt_val = None
+        dt_raw = str(data.get("dt") or "")
+        if dt_raw:
+            try:
+                dt_val = datetime.fromisoformat(dt_raw)
+            except ValueError:
+                dt_val = None
+        gps_raw = data.get("gps")
+        gps_val = (
+            (float(gps_raw[0]), float(gps_raw[1]))
+            if isinstance(gps_raw, (list, tuple)) and len(gps_raw) == 2
+            else None
+        )
+        return cls(
+            dt=dt_val,
+            dt_text=str(data.get("dt_text") or ""),
+            offset=str(data.get("offset") or ""),
+            make=str(data.get("make") or ""),
+            model=str(data.get("model") or ""),
+            gps=gps_val,
+            orientation=int(data.get("orientation") or 1),
+            source=str(data.get("source") or "exif"),
+            exposure=str(data.get("exposure") or ""),
+            fnumber=str(data.get("fnumber") or ""),
+            iso=int(data.get("iso") or 0),
+            focal=str(data.get("focal") or ""),
+            focal35=str(data.get("focal35") or ""),
+            lens=str(data.get("lens") or ""),
+            exposure_program=str(data.get("exposure_program") or ""),
+            metering_mode=str(data.get("metering_mode") or ""),
+            exposure_bias=str(data.get("exposure_bias") or ""),
+            white_balance=str(data.get("white_balance") or ""),
+            flash=str(data.get("flash") or ""),
+            width=int(data.get("width") or 0),
+            height=int(data.get("height") or 0),
+        )
+
 
 class _Src:
     def read(self, off: int, size: int) -> bytes:  # pragma: no cover - 接口
@@ -431,31 +495,56 @@ def _extract(tags: dict[int, tuple[int, bytes]], endian: str) -> ExifInfo:
 
 
 def _from_jpeg(src: _File) -> ExifInfo | None:
-    window = src.read(0, min(src.size, 4 * 1024 * 1024))
+    """渐进跳读 JPEG 段头：优先仅读前 64 KB，按需跳读至最多 4 MB。"""
+    limit = min(src.size, 4 * 1024 * 1024)
+    head = src.read(0, min(limit, 65536))
+    head_len = len(head)
+
+    def read_at(off: int, length: int) -> bytes:
+        if off < 0 or length < 0 or off + length > limit:
+            return b""
+        if off + length <= head_len:
+            return head[off:off + length]
+        return src.read(off, length)
+
     i = 2
-    n = len(window)
     info: ExifInfo | None = None
     sof_w = 0
     sof_h = 0
-    while i + 4 <= n:
-        if window[i] != 0xFF:
+    while i + 2 <= limit:
+        b0 = read_at(i, 1)
+        if not b0:
+            break
+        if b0[0] != 0xFF:
             i += 1
             continue
-        marker = window[i + 1]
-        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7 or marker == 0xFF:
-            i += 1 if marker == 0xFF else 2
+        b1 = read_at(i + 1, 1)
+        if not b1:
+            break
+        marker = b1[0]
+        if marker == 0xFF:
+            i += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
             continue
         if marker in (0xD9, 0xDA):
             break
-        seg_len = int.from_bytes(window[i + 2:i + 4], "big")
+        len_raw = read_at(i + 2, 2)
+        if len(len_raw) < 2:
+            break
+        seg_len = int.from_bytes(len_raw, "big")
         if seg_len < 2:
             break
-        if marker == 0xE1 and window[i + 4:i + 10] == b"Exif\x00\x00":
-            body = window[i + 10:i + 2 + seg_len]
-            tags, endian = _parse_tiff(_Buf(body))
-            info = _extract(tags, endian)
-        elif marker in (0xC0, 0xC1, 0xC2, 0xC3) and i + 9 <= n:
-            sof_h, sof_w = struct.unpack(">HH", window[i + 5:i + 9])
+        if marker == 0xE1 and seg_len >= 8 and read_at(i + 4, 6) == b"Exif\x00\x00":
+            body = read_at(i + 10, seg_len - 8)
+            if len(body) == seg_len - 8:
+                tags, endian = _parse_tiff(_Buf(body))
+                info = _extract(tags, endian)
+        elif marker in (0xC0, 0xC1, 0xC2, 0xC3) and seg_len >= 7:
+            sof_raw = read_at(i + 5, 4)
+            if len(sof_raw) == 4:
+                sof_h, sof_w = struct.unpack(">HH", sof_raw)
         if info is not None and sof_w > 0:
             break
         i += 2 + seg_len
@@ -468,9 +557,13 @@ def _from_jpeg(src: _File) -> ExifInfo | None:
 
 
 def _from_embedded(src: _File) -> ExifInfo | None:
-    """在文件首部搜索内嵌 Exif 块，用于 RAF / CR3 / HEIC 之类的容器。"""
-    window = src.read(0, min(src.size, 2 * 1024 * 1024))
+    """在文件首部搜索内嵌 Exif 块，用于 RAF / CR3 / HEIC 之类的容器（先 128 KB，必要时 2 MB）。"""
+    fast_cap = min(src.size, 131072)
+    window = src.read(0, fast_cap)
     idx = window.find(b"Exif\x00\x00")
+    if idx < 0 and src.size > fast_cap:
+        window = src.read(0, min(src.size, 2 * 1024 * 1024))
+        idx = window.find(b"Exif\x00\x00")
     if idx < 0:
         return None
     tags, endian = _parse_tiff(_Buf(window[idx + 6:]))

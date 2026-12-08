@@ -54,8 +54,11 @@ export function closeModal() {
   $("modal-backdrop").classList.add("hidden");
 }
 
-export async function api(url, method = "GET", body = null) {
+export async function api(url, method = "GET", body = null, extra = null) {
   const opts = { method, credentials: "same-origin", headers: {} };
+  if (extra && extra.signal) {
+    opts.signal = extra.signal;
+  }
   if (body !== null) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -63,7 +66,8 @@ export async function api(url, method = "GET", body = null) {
   let resp;
   try {
     resp = await fetch(url, opts);
-  } catch {
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
     throw new Error("与本地服务断开连接，请关闭窗口后重新双击「照片管家」启动");
   }
   const data = await resp.json().catch(() => ({}));

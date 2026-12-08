@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -18,6 +19,9 @@ def find_xmp_sidecar(photo_path: str | Path) -> Path | None:
     direct = p.with_suffix(".xmp")
     if direct.is_file():
         return direct
+    if os.name == "nt":
+        # Windows 文件系统默认大小写不敏感，直接跳过全目录扫描避免 O(N^2) stat
+        return None
     upper = p.with_suffix(".XMP")
     if upper.is_file():
         return upper
@@ -26,9 +30,12 @@ def find_xmp_sidecar(photo_path: str | Path) -> Path | None:
         return None
     target_stem = p.stem.lower()
     try:
-        for entry in parent.iterdir():
-            if entry.is_file() and entry.suffix.lower() == ".xmp" and entry.stem.lower() == target_stem:
-                return entry
+        with os.scandir(parent) as it:
+            for entry in it:
+                name = entry.name
+                stem, ext = os.path.splitext(name)
+                if ext.lower() == ".xmp" and stem.lower() == target_stem and entry.is_file():
+                    return Path(entry.path)
     except OSError:
         pass
     return None
@@ -49,15 +56,55 @@ def _parse_rating(raw: str | None) -> int | None:
     return None
 
 
-def read_xmp_meta(photo_path: str | Path) -> dict | None:
-    """读取照片旁 .xmp 里的 Rating 与 Label；不存在或无效返回 None。"""
-    sidecar = find_xmp_sidecar(photo_path)
-    if sidecar is None:
-        return None
+def read_xmp_file(sidecar: Path) -> dict | None:
+    """直接读取已知路径的 .xmp 侧车，供批量扫描复用以免重复查盘。"""
     try:
         text = sidecar.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
+
+    rating: int | None = None
+    label: str = ""
+    try:
+        root = ET.fromstring(text)
+        rating_attr = f"{{{XMP_NS}}}Rating"
+        label_attr = f"{{{XMP_NS}}}Label"
+        for elem in root.iter():
+            if rating is None:
+                if rating_attr in elem.attrib:
+                    rating = _parse_rating(elem.attrib.get(rating_attr))
+                elif elem.tag == rating_attr and elem.text:
+                    rating = _parse_rating(elem.text)
+            if not label:
+                if label_attr in elem.attrib:
+                    label = str(elem.attrib.get(label_attr) or "").strip()
+                elif elem.tag == label_attr and elem.text:
+                    label = elem.text.strip()
+            if rating is not None and label:
+                break
+    except ET.ParseError:
+        m_rate = re.search(r'(?:xmp|xap):Rating\s*=\s*["\'](-?\d+)["\']', text)
+        if m_rate:
+            rating = _parse_rating(m_rate.group(1))
+        m_lbl = re.search(r'(?:xmp|xap):Label\s*=\s*["\']([^"\']+)["\']', text)
+        if m_lbl:
+            label = m_lbl.group(1).strip()
+
+    if rating is None and not label:
+        return None
+    return {
+        "path": str(sidecar),
+        "rating": rating,
+        "label": label,
+    }
+
+
+def read_xmp_meta(photo_path: str | Path, sidecar: Path | None = None) -> dict | None:
+    """读取照片旁 .xmp 里的 Rating 与 Label；不存在或无效返回 None。"""
+    target = sidecar if sidecar is not None else find_xmp_sidecar(photo_path)
+    if target is None:
+        return None
+    return read_xmp_file(target)
 
     rating: int | None = None
     label: str = ""

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import os
 import shutil
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -19,14 +21,38 @@ RAW_PREVIEW_SCAN_BYTES = 8 * 1024 * 1024
 DEFAULT_CACHE_LIMIT_BYTES = 500 * 1024 * 1024
 
 
+_inflight_guard = threading.Lock()
+_inflight_locks: dict[str, list] = {}
+_thumb_sem = threading.Semaphore(max(2, min(6, os.cpu_count() or 4)))
+
+
+@contextlib.contextmanager
+def _singleflight(key: str):
+    with _inflight_guard:
+        entry = _inflight_locks.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _inflight_locks[key] = entry
+        entry[1] += 1
+    lock = entry[0]
+    try:
+        with lock:
+            yield
+    finally:
+        with _inflight_guard:
+            entry[1] -= 1
+            if entry[1] <= 0 and _inflight_locks.get(key) is entry:
+                _inflight_locks.pop(key, None)
+
+
 def _cache_key(path: Path, max_dim: int, quality: int, extra: str = "") -> str:
     st = path.stat()
     raw = f"{norm(path)}|{st.st_mtime_ns}|{st.st_size}|{max_dim}|{quality}|{extra}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def extract_raw_preview(path: Path) -> bytes | None:
-    """从 RAW/NEF/CR2/ARW 等文件首部提取最大的内嵌 JPEG 预览图。"""
+def extract_raw_preview_image(path: Path, target_dim: int = 0) -> Image.Image | None:
+    """从 RAW/NEF/CR2/ARW 等文件首部提取最大内嵌预览并直接返回转正后的 RGB Image。"""
     try:
         size = path.stat().st_size
         with open(path, "rb") as fh:
@@ -34,11 +60,11 @@ def extract_raw_preview(path: Path) -> bytes | None:
     except OSError:
         return None
 
-    best_bytes: bytes | None = None
+    best_idx = -1
     best_area = 0
     pos = 0
     checked = 0
-    # RAW 头部可能嵌套多个缩略图（小图/EXIF图/大预览图），挑像素面积最大的有效 JPEG
+    # 第一轮仅探测偏移与尺寸，不完整解码/重编码，选面积最大的内嵌 JPEG
     while checked < 16:
         idx = data.find(b"\xff\xd8\xff", pos)
         if idx < 0:
@@ -50,34 +76,59 @@ def extract_raw_preview(path: Path) -> bytes | None:
                 w, h = im.size
                 area = w * h
                 if area > best_area and w >= 120 and h >= 90:
-                    im.load()
                     best_area = area
-                    out = io.BytesIO()
-                    ImageOps.exif_transpose(im).convert("RGB").save(out, format="JPEG", quality=90)
-                    best_bytes = out.getvalue()
+                    best_idx = idx
         except Exception:
             continue
-    return best_bytes
 
-
-def open_image_rgb(path: str | Path) -> Image.Image | None:
-    """打开任意支持的图像（含 RAW 内嵌预览），自动按 EXIF 方向旋转并转为 RGB。"""
-    p = Path(path)
-    if media.classify(p) == media.KIND_RAW:
-        preview = extract_raw_preview(p)
-        if preview:
-            try:
-                with Image.open(io.BytesIO(preview)) as im:
-                    return im.convert("RGB")
-            except Exception:
-                return None
+    if best_idx < 0:
         return None
     try:
-        with Image.open(p) as im:
+        with Image.open(io.BytesIO(data[best_idx:])) as im:
+            if target_dim > 0:
+                try:
+                    im.draft("RGB", (target_dim * 2, target_dim * 2))
+                except Exception:
+                    pass
             transposed = ImageOps.exif_transpose(im)
             return transposed.convert("RGB")
     except Exception:
         return None
+
+
+def extract_raw_preview(path: Path) -> bytes | None:
+    """从 RAW/NEF/CR2/ARW 等文件首部提取最大的内嵌 JPEG 预览图。"""
+    im = extract_raw_preview_image(path, target_dim=0)
+    if im is None:
+        return None
+    try:
+        out = io.BytesIO()
+        im.save(out, format="JPEG", quality=90)
+        return out.getvalue()
+    finally:
+        im.close()
+
+
+def _open_image_for_dim(path: str | Path, max_dim: int = 0) -> Image.Image | None:
+    p = Path(path)
+    if media.classify(p) == media.KIND_RAW:
+        return extract_raw_preview_image(p, target_dim=max_dim)
+    try:
+        with Image.open(p) as im:
+            if max_dim > 0 and p.suffix.lower() in (".jpg", ".jpeg"):
+                try:
+                    im.draft("RGB", (max_dim * 2, max_dim * 2))
+                except Exception:
+                    pass
+            transposed = ImageOps.exif_transpose(im)
+            return transposed.convert("RGB")
+    except Exception:
+        return None
+
+
+def open_image_rgb(path: str | Path) -> Image.Image | None:
+    """打开任意支持的图像（含 RAW 内嵌预览），自动按 EXIF 方向旋转并转为 RGB。"""
+    return _open_image_for_dim(path, max_dim=0)
 
 
 def _atomic_write(target: Path, data: bytes) -> None:
@@ -102,22 +153,36 @@ def get_cached_jpeg(
         except OSError:
             pass
 
-    im = open_image_rgb(p)
-    if im is None:
-        return None
-    try:
-        if max_dim > 0:
-            im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=quality, optimize=False)
-        data = buf.getvalue()
-    finally:
-        im.close()
-    try:
-        _atomic_write(cached, data)
-    except OSError:
-        pass
-    return data
+    with _singleflight(key):
+        if cached.is_file():
+            try:
+                return cached.read_bytes()
+            except OSError:
+                pass
+        is_thumb = 0 < max_dim <= 640
+        if is_thumb:
+            _thumb_sem.acquire()
+        try:
+            im = _open_image_for_dim(p, max_dim=max_dim)
+            if im is None:
+                return None
+            try:
+                if max_dim > 0:
+                    resample = Image.Resampling.BILINEAR if max_dim <= 480 else Image.Resampling.LANCZOS
+                    im.thumbnail((max_dim, max_dim), resample)
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=quality, optimize=False)
+                data = buf.getvalue()
+            finally:
+                im.close()
+        finally:
+            if is_thumb:
+                _thumb_sem.release()
+        try:
+            _atomic_write(cached, data)
+        except OSError:
+            pass
+        return data
 
 
 def get_full_jpeg(path: str | Path, cache_root: str | Path) -> tuple[bytes | None, str]:

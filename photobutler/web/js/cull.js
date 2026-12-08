@@ -5,6 +5,38 @@ import { $, state } from "./state.js";
 
 const _hooks = {};
 let _settleUnmarkedMode = "keep";
+let _enterSeq = 0;
+
+const FTHUMB_STEP = 90;
+const FTHUMB_OVERSCAN = 15;
+const GRID_CHUNK = 120;
+
+let _fthumbNodes = new Map();
+let _fthumbRaf = 0;
+let _fthumbScrollBound = false;
+let _gridObserver = null;
+let _gridLastScene = -1;
+
+function _setCullLoading(show, text = "正在读取批次照片…") {
+  state.cull.loading = show;
+  const vp = $("loupe-viewport");
+  if (!vp) return;
+  let el = $("cull-loading");
+  if (!el && show) {
+    el = document.createElement("div");
+    el.id = "cull-loading";
+    el.className = "cull-loading hidden";
+    vp.appendChild(el);
+  }
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle("hidden", !show);
+}
+
+function _rebuildShotMap() {
+  const c = state.cull;
+  c.shotByKey = new Map(c.shots.map((s) => [s.key, s]));
+}
 
 function _refreshXmpMenuLabel() {
   const c = state.cull;
@@ -48,18 +80,55 @@ export function registerCullHooks(hooks) {
 
 export function currentShot() {
   const c = state.cull;
-  return c.filtered.find((s) => s.key === c.currentKey) || c.filtered[0] || null;
+  if (c.filteredIndexByKey.has(c.currentKey)) {
+    return c.shotByKey.get(c.currentKey) || c.filtered[0] || null;
+  }
+  return c.filtered[0] || null;
 }
 
 export function currentIndex() {
   const c = state.cull;
-  return c.filtered.findIndex((s) => s.key === c.currentKey);
+  const idx = c.filteredIndexByKey.get(c.currentKey);
+  return idx === undefined ? -1 : idx;
 }
 
 export async function enterCull(batchId) {
+  const reqSeq = ++_enterSeq;
+  const c = state.cull;
+  clearTimeout(c.histTimer);
+  c.histTimer = null;
+  c.histAbort?.abort();
+  c.histAbort = null;
+  clearTimeout(c.preloadTimer);
+  c.preloadTimer = null;
+  c.preloadSeq += 1;
+
+  c.batchId = batchId;
+  c.shots = [];
+  c.scenes = [];
+  c.filtered = [];
+  c.currentKey = "";
+  c.shotByKey = new Map();
+  c.filteredIndexByKey = new Map();
+  c.listVersion += 1;
+
+  const batchMeta = state.batches.find((b) => b.id === batchId);
+  $("cull-batch-name").textContent = batchMeta ? batchMeta.name : "加载中…";
+  $("cull-counters").textContent = "加载中…";
+  $("loupe-img").removeAttribute("src");
+  $("loupe-mark-badge").classList.add("hidden");
+  $("loupe-burst-badge").classList.add("hidden");
+  $("cull-loupe").classList.remove("hidden");
+  $("cull-compare").classList.add("hidden");
+  $("cull-grid").classList.add("hidden");
+  $("filmstrip").innerHTML = "";
+  _fthumbNodes.clear();
+  _hooks.onSwitchView?.("cull");
+  _setCullLoading(true, "正在扫描批次照片与 EXIF…");
+
   try {
     const data = await api(`/api/batch/${encodeURIComponent(batchId)}/photos`);
-    const c = state.cull;
+    if (reqSeq !== _enterSeq) return;
     c.batchId = batchId;
     c.name = data.name;
     c.path = data.path;
@@ -81,8 +150,9 @@ export async function enterCull(batchId) {
     c.viewed = new Set(c.shots.filter((s) => s.viewed).map((s) => s.key));
     c.pendingViewed = new Set();
     c.preloadCache.clear();
+    _rebuildShotMap();
 
-    _hooks.onSwitchView?.("cull");
+    _setCullLoading(false);
     $("cull-batch-name").textContent = c.name;
     _refreshXmpMenuLabel();
     document.querySelectorAll("#cull-filter-group .seg").forEach((s) => s.classList.toggle("active", s.dataset.cfilter === "all"));
@@ -93,6 +163,8 @@ export async function enterCull(batchId) {
     c.currentKey = c.filtered[startIdx] ? c.filtered[startIdx].key : "";
     renderCullAll();
   } catch (err) {
+    if (reqSeq !== _enterSeq) return;
+    _setCullLoading(false);
     toast(err.message, "err");
     _hooks.onSwitchView?.("dashboard");
   }
@@ -105,7 +177,7 @@ function markViewedKeys(keys) {
     if (!k || c.viewed.has(k)) continue;
     c.viewed.add(k);
     c.pendingViewed.add(k);
-    const shot = c.shots.find((s) => s.key === k);
+    const shot = c.shotByKey.get(k);
     if (shot) shot.viewed = true;
     added = true;
   }
@@ -121,7 +193,9 @@ export function applyCullFilter() {
     if (f === "burst") return s.burst_id > 0;
     return s.mark === f;
   });
-  if (!c.filtered.some((s) => s.key === c.currentKey)) {
+  c.filteredIndexByKey = new Map(c.filtered.map((s, i) => [s.key, i]));
+  c.listVersion += 1;
+  if (!c.filteredIndexByKey.has(c.currentKey)) {
     c.currentKey = c.filtered[0] ? c.filtered[0].key : "";
   }
 }
@@ -173,14 +247,32 @@ function updateBottomButtons() {
   renderStarBar(cur);
 }
 
-function preloadAround(idx) {
+function _runPreloadQueue(idx, seq) {
   const c = state.cull;
-  for (let d = -3; d <= 5; d++) {
+  if (seq !== c.preloadSeq || c.mode !== "loupe") return;
+  const offsets = [1, 2, -1, 3, 4, -2];
+  const queue = [];
+  for (const d of offsets) {
     const s = c.filtered[idx + d];
     if (!s) continue;
     const url = imgUrl("preview", s.preview_path);
-    if (!c.preloadCache.has(url)) {
+    if (!c.preloadCache.has(url)) queue.push(url);
+  }
+  let pos = 0;
+  let active = 0;
+  const pump = () => {
+    if (seq !== c.preloadSeq || c.mode !== "loupe") return;
+    while (active < 2 && pos < queue.length) {
+      const url = queue[pos++];
+      if (c.preloadCache.has(url)) continue;
+      active++;
       const im = new Image();
+      const done = () => {
+        active--;
+        pump();
+      };
+      im.onload = done;
+      im.onerror = done;
       im.src = url;
       c.preloadCache.set(url, im);
       if (c.preloadCache.size > 40) {
@@ -188,7 +280,18 @@ function preloadAround(idx) {
         c.preloadCache.delete(firstKey);
       }
     }
-  }
+  };
+  pump();
+}
+
+function preloadAround(idx) {
+  const c = state.cull;
+  clearTimeout(c.preloadTimer);
+  const seq = ++c.preloadSeq;
+  c.preloadTimer = setTimeout(() => {
+    c.preloadTimer = null;
+    _runPreloadQueue(idx, seq);
+  }, 80);
 }
 
 function burstRankInfo(shot) {
@@ -276,9 +379,15 @@ function renderLoupe() {
   vp.classList.remove("zoomed");
   $("loupe-zoom-hint").classList.add("hidden");
 
+  const preloadSeq = c.preloadSeq;
   img.onload = () => {
     applyLoupeTransform();
     if (c.showClip && c.zoomFactor <= 1.02) drawClippingOverlay();
+    if (c.preloadTimer && preloadSeq === c.preloadSeq) {
+      clearTimeout(c.preloadTimer);
+      c.preloadTimer = null;
+      _runPreloadQueue(idx, preloadSeq);
+    }
   };
   img.src = imgUrl("preview", shot.preview_path);
 
@@ -344,15 +453,30 @@ async function renderHud(shot, idx) {
   }
   $("hud-badges").innerHTML = badges.join("");
 
-  try {
-    const hist = await api(`/api/img/histogram?path=${encodeURIComponent(shot.preview_path)}`);
-    if (currentShot()?.key === shot.key) {
-      drawHistogram(hist);
-      renderAdvice(hist);
+  const c = state.cull;
+  clearTimeout(c.histTimer);
+  c.histAbort?.abort();
+  const targetKey = shot.key;
+  const targetPath = shot.preview_path;
+  c.histTimer = setTimeout(async () => {
+    c.histTimer = null;
+    if (currentShot()?.key !== targetKey) return;
+    const ctrl = new AbortController();
+    c.histAbort = ctrl;
+    try {
+      const hist = await api(`/api/img/histogram?path=${encodeURIComponent(targetPath)}`, "GET", null, {
+        signal: ctrl.signal,
+      });
+      if (currentShot()?.key === targetKey) {
+        drawHistogram(hist);
+        renderAdvice(hist);
+      }
+    } catch {
+      // ignore abort or transient errors
+    } finally {
+      if (c.histAbort === ctrl) c.histAbort = null;
     }
-  } catch {
-    // ignore
-  }
+  }, 120);
 }
 
 function renderAdvice(hist) {
@@ -636,31 +760,45 @@ export async function measureCompareRoiSharpness() {
 
 /* ---------- 网格模式（含场景分段） & 胶片条 ---------- */
 
-function renderGrid() {
+function _buildGridCardHtml(s) {
   const c = state.cull;
-  $("grid-sel-cnt").textContent = c.gridSelected.size;
+  const checked = c.gridSelected.has(s.key) ? "checked" : "";
+  const active = s.key === c.currentKey ? "active" : "";
+  const mcls = s.mark ? `mark-${s.mark}` : "";
+  const burstBadge =
+    s.burst_id > 0
+      ? `<span class="gcard-burst ${s.is_bracket ? "hdr" : ""}">${s.is_bracket ? `HDR #${s.burst_id}` : `连拍 #${s.burst_id}`}</span>`
+      : "";
+  const starBadge = s.xmp_rating > 0 ? `<span class="star-chip">★${s.xmp_rating}</span>` : "";
+  return `
+    <div class="gcard ${active} ${mcls}" data-action="jump-to-photo" data-key="${esc(s.key)}" data-loupe="1">
+      <input type="checkbox" class="gcard-chk" ${checked} data-key="${esc(s.key)}" />
+      ${burstBadge}
+      ${starBadge}
+      <img src="${imgUrl("thumb", s.preview_path)}" loading="lazy" decoding="async" alt="" />
+      <div class="gcard-foot">
+        <span>${esc(s.stem)}</span>
+        <span>${esc(s.taken_time)}</span>
+      </div>
+    </div>`;
+}
 
-  const sceneBar = $("cull-scene-bar");
+function _appendGridUntil(targetCount) {
+  const c = state.cull;
+  const sentinel = $("grid-sentinel");
+  if (!sentinel) return;
   const scenes = c.scenes || [];
-  if (scenes.length > 1) {
-    sceneBar.classList.remove("hidden");
-    sceneBar.innerHTML = scenes
-      .map(
-        (sc) =>
-          `<button type="button" class="scene-chip" data-action="jump-scene" data-scene-id="${sc.id}">场景 ${sc.id} · ${esc(sc.start_time)}-${esc(sc.end_time)} (${sc.count}张)</button>`
-      )
-      .join("");
-  } else {
-    sceneBar.classList.add("hidden");
-    sceneBar.innerHTML = "";
+  const limit = Math.min(targetCount, c.filtered.length);
+  if (c.gridRenderedCount >= limit) {
+    sentinel.classList.toggle("hidden", c.gridRenderedCount >= c.filtered.length);
+    return;
   }
-
-  let lastScene = -1;
   const htmlParts = [];
-  for (const s of c.filtered) {
+  for (let i = c.gridRenderedCount; i < limit; i++) {
+    const s = c.filtered[i];
     const scId = s.scene_id || 1;
-    if (scenes.length > 1 && scId !== lastScene) {
-      lastScene = scId;
+    if (scenes.length > 1 && scId !== _gridLastScene) {
+      _gridLastScene = scId;
       const meta = scenes.find((x) => x.id === scId);
       const title = meta ? `场景 ${scId}（${meta.start_time} - ${meta.end_time} · 共 ${meta.count} 张）` : `场景 ${scId}`;
       htmlParts.push(`
@@ -670,30 +808,100 @@ function renderGrid() {
         </div>
       `);
     }
-    const checked = c.gridSelected.has(s.key) ? "checked" : "";
-    const active = s.key === c.currentKey ? "active" : "";
-    const mcls = s.mark ? `mark-${s.mark}` : "";
-    const burstBadge =
-      s.burst_id > 0
-        ? `<span class="gcard-burst ${s.is_bracket ? "hdr" : ""}">${s.is_bracket ? `HDR #${s.burst_id}` : `连拍 #${s.burst_id}`}</span>`
-        : "";
-    const starBadge = s.xmp_rating > 0 ? `<span class="star-chip">★${s.xmp_rating}</span>` : "";
-    htmlParts.push(`
-      <div class="gcard ${active} ${mcls}" data-action="jump-to-photo" data-key="${esc(s.key)}" data-loupe="1">
-        <input type="checkbox" class="gcard-chk" ${checked} data-key="${esc(s.key)}" />
-        ${burstBadge}
-        ${starBadge}
-        <img src="${imgUrl("thumb", s.preview_path)}" loading="lazy" alt="" />
-        <div class="gcard-foot">
-          <span>${esc(s.stem)}</span>
-          <span>${esc(s.taken_time)}</span>
-        </div>
-      </div>`);
+    htmlParts.push(_buildGridCardHtml(s));
   }
-  $("grid-items").innerHTML = htmlParts.join("");
+  c.gridRenderedCount = limit;
+  sentinel.insertAdjacentHTML("beforebegin", htmlParts.join(""));
+  sentinel.classList.toggle("hidden", c.gridRenderedCount >= c.filtered.length);
+}
+
+function _patchGridNodes() {
+  const c = state.cull;
+  const container = $("grid-items");
+  if (!container) return;
+  const cards = container.querySelectorAll(".gcard[data-key]");
+  for (const el of cards) {
+    const key = el.dataset.key;
+    const s = c.shotByKey.get(key);
+    if (!s) continue;
+    el.classList.toggle("active", key === c.currentKey);
+    el.classList.toggle("mark-pick", s.mark === "pick");
+    el.classList.toggle("mark-jpg", s.mark === "jpg");
+    el.classList.toggle("mark-trash", s.mark === "trash");
+    const chk = el.querySelector(".gcard-chk");
+    if (chk) chk.checked = c.gridSelected.has(key);
+    let starEl = el.querySelector(".star-chip");
+    if (s.xmp_rating > 0) {
+      if (!starEl) {
+        starEl = document.createElement("span");
+        starEl.className = "star-chip";
+        el.appendChild(starEl);
+      }
+      starEl.textContent = `★${s.xmp_rating}`;
+    } else if (starEl) {
+      starEl.remove();
+    }
+  }
+}
+
+function renderGrid() {
+  const c = state.cull;
+  $("grid-sel-cnt").textContent = c.gridSelected.size;
+
+  const sceneBar = $("cull-scene-bar");
+  const scenes = c.scenes || [];
+  if (scenes.length > 1) {
+    sceneBar.classList.remove("hidden");
+    if (c.gridVersion !== c.listVersion) {
+      sceneBar.innerHTML = scenes
+        .map(
+          (sc) =>
+            `<button type="button" class="scene-chip" data-action="jump-scene" data-scene-id="${sc.id}">场景 ${sc.id} · ${esc(sc.start_time)}-${esc(sc.end_time)} (${sc.count}张)</button>`
+        )
+        .join("");
+    }
+  } else {
+    sceneBar.classList.add("hidden");
+    sceneBar.innerHTML = "";
+  }
+
+  if (c.gridVersion === c.listVersion && $("grid-sentinel")) {
+    _patchGridNodes();
+    return;
+  }
+
+  if (_gridObserver) {
+    _gridObserver.disconnect();
+    _gridObserver = null;
+  }
+  const container = $("grid-items");
+  container.innerHTML = `<div id="grid-sentinel" class="grid-sentinel"></div>`;
+  c.gridRenderedCount = 0;
+  _gridLastScene = -1;
+  c.gridVersion = c.listVersion;
+  _appendGridUntil(GRID_CHUNK);
+
+  const sentinel = $("grid-sentinel");
+  if (sentinel && c.gridRenderedCount < c.filtered.length && typeof IntersectionObserver === "function") {
+    _gridObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          _appendGridUntil(c.gridRenderedCount + GRID_CHUNK);
+        }
+      },
+      { root: container, rootMargin: "400px" }
+    );
+    _gridObserver.observe(sentinel);
+  }
 }
 
 export function jumpToScene(sceneId) {
+  const c = state.cull;
+  const sid = Number(sceneId);
+  const idx = c.filtered.findIndex((s) => (s.scene_id || 1) === sid);
+  if (idx >= 0 && idx >= c.gridRenderedCount) {
+    _appendGridUntil(idx + 40);
+  }
   const el = $(`scene-head-${sceneId}`);
   if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -717,6 +925,7 @@ export function markSceneJpg(sceneId) {
   if (c.undoStack.length > 100) c.undoStack.shift();
   queueSaveMarks(updates);
   toast(`已将场景 ${sceneId} 的 ${changes.length} 张未标照片设为「只留 JPG」`, "ok");
+  if (c.filter === "unmarked") applyCullFilter();
   renderCullAll();
 }
 
@@ -737,24 +946,124 @@ export function toggleGridSel(chk) {
   $("grid-sel-cnt").textContent = sel.size;
 }
 
+function _patchFilmstripNode(el, s) {
+  const c = state.cull;
+  el.classList.toggle("active", s.key === c.currentKey);
+  el.classList.toggle("mark-pick", s.mark === "pick");
+  el.classList.toggle("mark-jpg", s.mark === "jpg");
+  el.classList.toggle("mark-trash", s.mark === "trash");
+  let starEl = el.querySelector(".star-chip");
+  if (s.xmp_rating > 0) {
+    if (!starEl) {
+      starEl = document.createElement("span");
+      starEl.className = "star-chip";
+      el.appendChild(starEl);
+    }
+    starEl.textContent = `★${s.xmp_rating}`;
+  } else if (starEl) {
+    starEl.remove();
+  }
+}
+
+function _createFilmstripNode(s, idx) {
+  const el = document.createElement("div");
+  el.className = "fthumb";
+  el.dataset.action = "jump-to-photo";
+  el.dataset.key = s.key;
+  el.dataset.loupe = "0";
+  el.style.transform = `translateX(${idx * FTHUMB_STEP}px)`;
+
+  const img = document.createElement("img");
+  img.src = imgUrl("thumb", s.preview_path);
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.alt = "";
+  el.appendChild(img);
+
+  const dot = document.createElement("span");
+  dot.className = "fdot";
+  el.appendChild(dot);
+
+  _patchFilmstripNode(el, s);
+  return el;
+}
+
+function _renderFilmstripWindow() {
+  const c = state.cull;
+  const strip = $("filmstrip");
+  const track = strip?.querySelector(".filmstrip-track");
+  if (!track) return;
+  const total = c.filtered.length;
+  if (!total) {
+    for (const node of _fthumbNodes.values()) node.remove();
+    _fthumbNodes.clear();
+    return;
+  }
+  const viewW = strip.clientWidth || 800;
+  const sl = strip.scrollLeft || 0;
+  const start = Math.max(0, Math.floor(sl / FTHUMB_STEP) - FTHUMB_OVERSCAN);
+  const end = Math.min(total - 1, Math.ceil((sl + viewW) / FTHUMB_STEP) + FTHUMB_OVERSCAN);
+
+  for (const [idx, node] of _fthumbNodes.entries()) {
+    if (idx < start || idx > end) {
+      node.remove();
+      _fthumbNodes.delete(idx);
+    }
+  }
+  const frag = document.createDocumentFragment();
+  for (let i = start; i <= end; i++) {
+    const s = c.filtered[i];
+    let node = _fthumbNodes.get(i);
+    if (!node) {
+      node = _createFilmstripNode(s, i);
+      _fthumbNodes.set(i, node);
+      frag.appendChild(node);
+    } else {
+      _patchFilmstripNode(node, s);
+    }
+  }
+  if (frag.childNodes.length) track.appendChild(frag);
+}
+
+function _bindFilmstripScroll() {
+  if (_fthumbScrollBound) return;
+  const strip = $("filmstrip");
+  if (!strip) return;
+  _fthumbScrollBound = true;
+  strip.addEventListener("scroll", () => {
+    if (_fthumbRaf) return;
+    _fthumbRaf = requestAnimationFrame(() => {
+      _fthumbRaf = 0;
+      _renderFilmstripWindow();
+    });
+  });
+}
+
 function renderFilmstrip() {
   const c = state.cull;
   const strip = $("filmstrip");
-  strip.innerHTML = c.filtered
-    .map((s) => {
-      const active = s.key === c.currentKey ? "active" : "";
-      const mcls = s.mark ? `mark-${s.mark}` : "";
-      const starBadge = s.xmp_rating > 0 ? `<span class="star-chip">★${s.xmp_rating}</span>` : "";
-      return `
-      <div class="fthumb ${active} ${mcls}" data-action="jump-to-photo" data-key="${esc(s.key)}" data-loupe="0">
-        <img src="${imgUrl("thumb", s.preview_path)}" loading="lazy" alt="" />
-        ${starBadge}
-        <span class="fdot"></span>
-      </div>`;
-    })
-    .join("");
-  const curEl = strip.querySelector(".fthumb.active");
-  if (curEl) curEl.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+  if (!strip) return;
+  _bindFilmstripScroll();
+
+  if (c.filmstripVersion !== c.listVersion || !strip.querySelector(".filmstrip-track")) {
+    _fthumbNodes.clear();
+    const totalW = Math.max(0, c.filtered.length * FTHUMB_STEP - 6);
+    strip.innerHTML = `<div class="filmstrip-track" style="width:${totalW}px"></div>`;
+    c.filmstripVersion = c.listVersion;
+  }
+
+  const curIdx = currentIndex();
+  if (curIdx >= 0) {
+    const itemLeft = curIdx * FTHUMB_STEP;
+    const itemRight = itemLeft + 84;
+    const viewW = strip.clientWidth || 800;
+    const sl = strip.scrollLeft;
+    if (itemLeft < sl + 40 || itemRight > sl + viewW - 40) {
+      const target = Math.max(0, itemLeft - (viewW - 84) / 2);
+      strip.scrollLeft = target;
+    }
+  }
+  _renderFilmstripWindow();
 }
 
 export function jumpToPhoto(key, enterLoupe) {
@@ -826,7 +1135,7 @@ export async function flushMarks(opts = {}) {
 
 export function markKey(key, mark) {
   const c = state.cull;
-  const shot = c.shots.find((s) => s.key === key);
+  const shot = c.shotByKey.get(key);
   if (!shot) return;
   const prev = shot.mark || "";
   if (prev === mark) return;
@@ -903,7 +1212,7 @@ export function markBurstBest() {
 
 export function confirmBurstBest(key) {
   closeModal();
-  const shot = state.cull.shots.find((s) => s.key === key);
+  const shot = state.cull.shotByKey.get(key);
   if (shot && shot.burst_id > 0) applyBurstBestForShot(shot);
 }
 
@@ -983,6 +1292,7 @@ export async function importXmpMarks() {
     c.scenes = fresh.scenes || [];
     c.xmpAvailableCount = Number(fresh.xmp_available_count || 0);
     c.viewed = new Set(c.shots.filter((s) => s.viewed).map((s) => s.key));
+    _rebuildShotMap();
     _refreshXmpMenuLabel();
     applyCullFilter();
     renderCullAll();
@@ -1001,7 +1311,7 @@ export function undoMark() {
   }
   const updates = {};
   for (const ch of entry.changes) {
-    const shot = c.shots.find((s) => s.key === ch.key);
+    const shot = c.shotByKey.get(ch.key);
     if (shot) {
       shot.mark = ch.prev;
       updates[ch.key] = ch.prev;

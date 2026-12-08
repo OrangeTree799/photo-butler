@@ -1799,5 +1799,131 @@ class TestCliEntrypoint(unittest.TestCase):
         self.assertIn("检查完成", out)
 
 
+class TestCullPerformanceAndCache(unittest.TestCase):
+    def test_large_batch_xmp_scan_and_disk_exif_cache(self):
+        with tmpdir() as root:
+            lib = root / "lib"
+            batch_dir = lib / "原片" / "2026" / "2026-10-01_大批量测试"
+            batch_dir.mkdir(parents=True)
+            for i in range(200):
+                stem = f"DSC_{1000 + i:04d}"
+                jpg = batch_dir / f"{stem}.JPG"
+                raw = batch_dir / f"{stem}.NEF"
+                fixtures.make_jpg(jpg, dt_text=f"2026:10:01 10:{i // 60:02d}:{i % 60:02d}")
+                raw.write_bytes(b"II*\x00\x08\x00\x00\x00\x00\x00")
+            xmp.write_xmp_rating(batch_dir / "DSC_1005.NEF", rating=5)
+            xmp.write_xmp_rating(batch_dir / "DSC_1012.JPG", rating=-1)
+
+            media.clear_exif_cache()
+            bid = workspace.encode_batch_id("2026/2026-10-01_大批量测试")
+            t0 = time.perf_counter()
+            res1 = workspace.get_batch_photos(lib, bid)
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(len(res1["shots"]), 200)
+            self.assertEqual(res1["xmp_available_count"], 2)
+            self.assertLess(elapsed, 8.0)
+
+            by_stem = {s["stem"]: s for s in res1["shots"]}
+            self.assertEqual(by_stem["DSC_1005"]["xmp_rating"], 5)
+            self.assertEqual(by_stem["DSC_1005"]["xmp_suggested_mark"], "pick")
+            self.assertEqual(by_stem["DSC_1012"]["xmp_rating"], -1)
+            self.assertEqual(by_stem["DSC_1012"]["xmp_suggested_mark"], "trash")
+
+            cache_files = list((lib / ".photo-butler" / "cache" / "exif_batches").glob("*.json"))
+            self.assertEqual(len(cache_files), 1)
+
+            # 模拟重启：清空内存 EXIF 缓存，二次加载必须 100% 命中磁盘缓存
+            media.clear_exif_cache()
+            with mock.patch("photobutler.media.file_exif", side_effect=AssertionError("should hit disk exif cache")):
+                res2 = workspace.get_batch_photos(lib, bid)
+            self.assertEqual(len(res2["shots"]), 200)
+            self.assertEqual(res2["shots"][0]["taken_iso"], res1["shots"][0]["taken_iso"])
+
+            # 修改其中 1 张 JPG 字节后，仅该 1 张重新解析 EXIF，其余仍走缓存
+            changed = batch_dir / "DSC_1000.JPG"
+            im_c = Image.new("RGB", (320, 240), (10, 20, 30))
+            ex_c = im_c.getexif()
+            ex_c[0x0132] = "2026:10:02 09:30:00"
+            im_c.save(changed, format="JPEG", exif=ex_c.tobytes())
+            im_c.close()
+            media.clear_exif_cache()
+            seen_reparse: list[str] = []
+            orig_file_exif = media.file_exif
+
+            def tracked_file_exif(path, *args, **kwargs):
+                seen_reparse.append(Path(path).name)
+                return orig_file_exif(path, *args, **kwargs)
+
+            with mock.patch("photobutler.media.file_exif", side_effect=tracked_file_exif):
+                res3 = workspace.get_batch_photos(lib, bid)
+            self.assertEqual(seen_reparse, ["DSC_1000.JPG"])
+            by_stem3 = {s["stem"]: s for s in res3["shots"]}
+            self.assertEqual(by_stem3["DSC_1000"]["exif"]["width"], 320)
+
+    def test_progressive_jpeg_exif_with_large_leading_segment(self):
+        with tmpdir() as root:
+            base = root / "base.jpg"
+            im = Image.new("RGB", (480, 320), (50, 80, 120))
+            ex = im.getexif()
+            ex[0x0132] = "2026:11:12 08:15:30"
+            im.save(base, format="JPEG", exif=ex.tobytes())
+            im.close()
+            raw = base.read_bytes()
+            # 在 SOI (FFD8) 之后插入 ~110 KB 的 APP2 填充段，迫使 EXIF 跨越首块 64 KB 窗口
+            pad_payload = b"X" * 60000
+            seg = b"\xff\xe2" + struct.pack(">H", len(pad_payload) + 2) + pad_payload
+            large_jpg = root / "large_head.jpg"
+            large_jpg.write_bytes(raw[:2] + seg + seg + raw[2:])
+
+            info = exifread_lite.read_exif(large_jpg)
+            self.assertIsNotNone(info)
+            self.assertEqual(info.dt.strftime("%Y-%m-%d %H:%M:%S"), "2026-11-12 08:15:30")
+            self.assertEqual((info.width, info.height), (480, 320))
+
+    def test_draft_thumbnail_preserves_exif_orientation_and_singleflight(self):
+        with tmpdir() as root:
+            cdir = root / "cache"
+            jpg = root / "rotated.jpg"
+            im = Image.new("RGB", (1600, 900), (30, 120, 210))
+            exif_obj = im.getexif()
+            exif_obj[0x0112] = 6  # 顺时针旋转 90° -> 转正后应为竖图 (width < height)
+            im.save(jpg, format="JPEG", quality=92, exif=exif_obj.tobytes())
+            im.close()
+
+            call_count = 0
+            cnt_lock = threading.Lock()
+            orig_open = imaging._open_image_for_dim
+
+            def counted_open(path, max_dim=0):
+                nonlocal call_count
+                with cnt_lock:
+                    call_count += 1
+                time.sleep(0.05)
+                return orig_open(path, max_dim=max_dim)
+
+            results: list[bytes | None] = []
+            with mock.patch("photobutler.imaging._open_image_for_dim", side_effect=counted_open):
+                barrier = threading.Barrier(4)
+
+                def worker():
+                    barrier.wait()
+                    results.append(imaging.get_cached_jpeg(jpg, cdir, max_dim=380, quality=80))
+
+                threads = [threading.Thread(target=worker) for _ in range(4)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join()
+
+            self.assertEqual(call_count, 1)
+            self.assertEqual(len(results), 4)
+            for data in results:
+                self.assertIsNotNone(data)
+                with Image.open(io.BytesIO(data)) as out_im:
+                    w, h = out_im.size
+                    self.assertLess(w, h)
+                    self.assertLessEqual(max(w, h), 380)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

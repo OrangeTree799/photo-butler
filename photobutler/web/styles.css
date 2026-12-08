@@ -435,6 +435,7 @@ code {
 .gcard {
   position: relative; background: var(--surface); border: 2px solid var(--border);
   border-radius: 8px; overflow: hidden; cursor: pointer;
+  content-visibility: auto; contain-intrinsic-size: 185px 175px;
 }
 .gcard.active { box-shadow: 0 0 0 2px var(--amber); }
 .gcard.mark-pick { border-color: var(--green); }
@@ -444,6 +445,7 @@ code {
 .gcard-foot { padding: 5px 8px; font-size: 11px; display: flex; justify-content: space-between; color: var(--muted); }
 .gcard-chk { position: absolute; top: 6px; left: 6px; width: 18px; height: 18px; accent-color: var(--amber); cursor: pointer; }
 .gcard-burst { position: absolute; top: 6px; right: 6px; background: rgba(245,158,11,.9); color: #111; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 99px; }
+.grid-sentinel { grid-column: 1 / -1; height: 1px; }
 
 /* 底部胶片条 + 防忘三大按钮 */
 .cull-bottom {
@@ -451,12 +453,19 @@ code {
   display: flex; flex-direction: column;
 }
 .filmstrip {
-  height: 76px; display: flex; align-items: center; gap: 6px; padding: 6px 12px;
+  height: 76px; display: flex; align-items: center; padding: 6px 12px;
   overflow-x: auto; border-bottom: 1px solid var(--border); background: #131519;
+  position: relative;
+}
+.filmstrip-track {
+  position: relative; height: 60px; flex-shrink: 0;
 }
 .fthumb {
   position: relative; height: 60px; width: 84px; flex-shrink: 0; border-radius: 6px;
   overflow: hidden; border: 2px solid transparent; cursor: pointer; background: #0b0c0e;
+}
+.filmstrip-track .fthumb {
+  position: absolute; top: 0; left: 0; will-change: transform;
 }
 .fthumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .fthumb.active { border-color: var(--amber); }
@@ -795,4 +804,10 @@ code {
 }
 .setup-dirs-grid {
   display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+}
+.cull-loading {
+  position: absolute; inset: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(15,17,21,.76); color: var(--text); font-size: 14px; font-weight: 600;
+  pointer-events: auto;
 }
